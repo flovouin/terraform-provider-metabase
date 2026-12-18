@@ -288,7 +288,9 @@ func updateCardsFromRawBody(bytes []byte, data *DashboardResourceModel, tabIdMap
 				delete(card, "dashboard_tab_id")
 			} else if tabIdFloat, ok := tabId.(float64); ok {
 				if userTabId, exists := tabIdMapping[int(tabIdFloat)]; exists {
-					card["dashboard_tab_id"] = userTabId
+					// Kept as a float64, like every number unmarshalled from `cards_json`, such that the comparison below
+					// does not see a difference between 1 and 1.0.
+					card["dashboard_tab_id"] = float64(userTabId)
 				}
 			}
 		}
@@ -440,9 +442,66 @@ func makeParametersFromModel(ctx context.Context, model types.String) (*[]metaba
 	return &parameters, diags
 }
 
+// Maps the user-provided tab IDs in the state to the IDs Metabase gave those tabs, using the dashboard as returned by
+// the Metabase API. Tabs are matched by position, as in `updateTabsFromRawBody`, which is how the state was built.
+func makeLiveTabIdsFromRawBody(bytes []byte, stateTabs types.String) (map[int]int, diag.Diagnostics) {
+	var diags diag.Diagnostics
+
+	liveTabIds := make(map[int]int)
+	if stateTabs.IsNull() {
+		return liveTabIds, diags
+	}
+
+	var existingTabs []map[string]any
+	if err := json.Unmarshal([]byte(stateTabs.ValueString()), &existingTabs); err != nil {
+		diags.AddError("Error deserializing existing tabs JSON value.", err.Error())
+		return liveTabIds, diags
+	}
+
+	var jsonResponse map[string]any
+	if err := json.Unmarshal(bytes, &jsonResponse); err != nil {
+		diags.AddError("Error deserializing get dashboard response.", err.Error())
+		return liveTabIds, diags
+	}
+
+	tabs, ok := jsonResponse["tabs"].([]any)
+	if !ok {
+		return liveTabIds, diags
+	}
+
+	for i, t := range tabs {
+		if i >= len(existingTabs) {
+			break
+		}
+		tab, ok := t.(map[string]any)
+		if !ok {
+			continue
+		}
+		metabaseId, ok := tab["id"].(float64)
+		if !ok {
+			continue
+		}
+		if userId, ok := existingTabs[i]["id"].(float64); ok {
+			liveTabIds[int(userId)] = int(metabaseId)
+		}
+	}
+
+	return liveTabIds, diags
+}
+
+// Returns the tab ID to send to Metabase for a user-provided tab ID: the ID of the existing tab when there is one,
+// otherwise the negated user ID, which makes Metabase create a new tab.
+func tabIdForUpdate(userId int, liveTabIds map[int]int) int {
+	if liveId, ok := liveTabIds[userId]; ok {
+		return liveId
+	}
+	return -userId
+}
+
 // Constructs the list of dashboard cards as a type-less list of maps that can be serialized to JSON.
 // The IDs of the cards are set to negative values, which will cause the Metabase API to create new cards (and replace the existing ones).
-func makeCardsFromModel(model types.String) ([]map[string]any, diag.Diagnostics) {
+// `dashboard_tab_id` is mapped to the ID sent for that tab (see `tabIdForUpdate`).
+func makeCardsFromModel(model types.String, liveTabIds map[int]int) ([]map[string]any, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
 	cardsJson := model.ValueString()
@@ -458,9 +517,8 @@ func makeCardsFromModel(model types.String) ([]map[string]any, diag.Diagnostics)
 	// For simplicity, new (negative) IDs are used, which will simply replace the existing cards.
 	for id, c := range cards {
 		c["id"] = -id
-		// Negate dashboard_tab_id to match the negated tab IDs.
 		if tabId, ok := c["dashboard_tab_id"].(float64); ok {
-			c["dashboard_tab_id"] = -int(tabId)
+			c["dashboard_tab_id"] = tabIdForUpdate(int(tabId), liveTabIds)
 		}
 	}
 
@@ -468,8 +526,9 @@ func makeCardsFromModel(model types.String) ([]map[string]any, diag.Diagnostics)
 }
 
 // Constructs the list of dashboard tabs as a type-less list of maps that can be serialized to JSON.
-// The IDs of the tabs are negated, which will cause the Metabase API to create new tabs.
-func makeTabsFromModel(model types.String) ([]map[string]any, diag.Diagnostics) {
+// A tab that already exists in Metabase keeps its ID, such that links to it keep working. Other tabs get a negated ID,
+// which will cause the Metabase API to create them.
+func makeTabsFromModel(model types.String, liveTabIds map[int]int) ([]map[string]any, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
 	if model.IsNull() {
@@ -485,10 +544,9 @@ func makeTabsFromModel(model types.String) ([]map[string]any, diag.Diagnostics) 
 		return nil, diags
 	}
 
-	// Negate user-provided IDs to signal creation of new tabs.
 	for _, t := range tabs {
 		if id, ok := t["id"].(float64); ok {
-			t["id"] = -int(id)
+			t["id"] = tabIdForUpdate(int(id), liveTabIds)
 		}
 	}
 
@@ -524,7 +582,7 @@ func (r *DashboardResource) Create(ctx context.Context, req resource.CreateReque
 
 	// The create dashboard endpoint does not support setting the dashcards. Those must be set by updating the dashboard
 	// afterwards.
-	updateResp, updateDiags := makeUpdateFromModel(ctx, r.client, createResp.JSON200.Id, *data, "update dashboard during creation")
+	updateResp, updateDiags := makeUpdateFromModel(ctx, r.client, createResp.JSON200.Id, *data, nil, "update dashboard during creation")
 	resp.Diagnostics.Append(updateDiags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -541,7 +599,8 @@ func (r *DashboardResource) Create(ctx context.Context, req resource.CreateReque
 
 // Calls the Metabase API to update a dashboard from a Terraform model.
 // This constructs a "raw" payload to handle the serialization of dashcards with a unique ID.
-func makeUpdateFromModel(ctx context.Context, client metabase.ClientWithResponsesInterface, dashboardId int, data DashboardResourceModel, operation string) (*metabase.UpdateDashboardResponse, diag.Diagnostics) {
+// liveTabIds maps user-provided tab IDs to the IDs of existing tabs in Metabase (nil when creating the dashboard).
+func makeUpdateFromModel(ctx context.Context, client metabase.ClientWithResponsesInterface, dashboardId int, data DashboardResourceModel, liveTabIds map[int]int, operation string) (*metabase.UpdateDashboardResponse, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
 	parameters, parametersDiags := makeParametersFromModel(context.Background(), data.ParametersJson)
@@ -550,13 +609,13 @@ func makeUpdateFromModel(ctx context.Context, client metabase.ClientWithResponse
 		return nil, diags
 	}
 
-	dashcards, cardsDiags := makeCardsFromModel(data.CardsJson)
+	dashcards, cardsDiags := makeCardsFromModel(data.CardsJson, liveTabIds)
 	diags.Append(cardsDiags...)
 	if diags.HasError() {
 		return nil, diags
 	}
 
-	tabs, tabsDiags := makeTabsFromModel(data.TabsJson)
+	tabs, tabsDiags := makeTabsFromModel(data.TabsJson, liveTabIds)
 	diags.Append(tabsDiags...)
 	if diags.HasError() {
 		return nil, diags
@@ -631,7 +690,21 @@ func (r *DashboardResource) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 
-	updateResp, diags := makeUpdateFromModel(ctx, r.client, int(data.Id.ValueInt64()), *data, "update dashboard")
+	// Reading the tabs as they are in Metabase, such that existing tabs are updated rather than recreated.
+	dashboardId := int(data.Id.ValueInt64())
+	getResp, err := r.client.GetDashboardWithResponse(ctx, dashboardId)
+	resp.Diagnostics.Append(checkMetabaseResponse(getResp, err, []int{200}, "get dashboard before update")...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	liveTabIds, diags := makeLiveTabIdsFromRawBody(getResp.Body, state.TabsJson)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	updateResp, diags := makeUpdateFromModel(ctx, r.client, dashboardId, *data, liveTabIds, "update dashboard")
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
