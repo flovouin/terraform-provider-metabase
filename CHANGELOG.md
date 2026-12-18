@@ -1,5 +1,10 @@
 ## Unreleased
 
+BUG FIXES:
+
+- `metabase_dashboard`: updating a dashboard no longer recreates its tabs. Tabs that already exist in Metabase keep their ID, such that links to a tab keep working, and only tabs added to `tabs_json` are created.
+- `metabase_dashboard`: fix the "Provider produced inconsistent result after apply" error on `cards_json` when the cards of a dashboard with tabs are not listed in the order of their `dashboard_tab_id`.
+
 ## 0.20.0 (2026-11-16)
 
 NEW FEATURES:

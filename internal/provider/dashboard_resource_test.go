@@ -2,10 +2,13 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strconv"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -257,6 +260,42 @@ func TestAccDashboardResource(t *testing.T) {
 }
 
 func testAccDashboardResourceWithTabs(name string, dashboardName string, description string, extraCard bool) string {
+	return testAccDashboardResourceWithTabsAndExtraTab(name, dashboardName, description, extraCard, false)
+}
+
+// With extraTab, a third tab (ID 3) is inserted between Tab 1 and Tab 2, with a card of its own.
+func testAccDashboardResourceWithTabsAndExtraTab(name string, dashboardName string, description string, extraCard bool, extraTab bool) string {
+	extraTabJson := ""
+	extraTabCardJson := ""
+	if extraTab {
+		extraTabJson = `
+    {
+      "id": 3,
+      "name": "Tab 1.5"
+    },`
+		extraTabCardJson = `
+    {
+      card_id = null
+      col = 0
+      row = 0
+      size_x = 6
+      size_y = 3
+      series = []
+      parameter_mappings = []
+      visualization_settings = {
+        virtual_card = {
+          name = null
+          display = "text"
+          visualization_settings = {}
+          dataset_query = {}
+          archived = false
+        }
+        text = "Content on Tab 1.5"
+      }
+      dashboard_tab_id = 3
+    },`
+	}
+
 	// Extra card for Tab 1 - inserted in sorted position (after Tab 1 col=0, before Tab 2)
 	extraCardJson := ""
 	if extraCard {
@@ -292,7 +331,7 @@ resource "metabase_dashboard" "%s" {
     {
       "id": 1,
       "name": "Tab 1"
-    },
+    },%s
     {
       "id": 2,
       "name": "Tab 2"
@@ -319,7 +358,7 @@ resource "metabase_dashboard" "%s" {
       }
       parameter_mappings = []
       dashboard_tab_id = 1
-    },%s
+    },%s%s
     {
       card_id = null
       col = 0
@@ -346,11 +385,15 @@ resource "metabase_dashboard" "%s" {
 		name,
 		dashboardName,
 		description,
+		extraTabJson,
 		extraCardJson,
+		extraTabCardJson,
 	)
 }
 
 func TestAccDashboardResourceWithTabs(t *testing.T) {
+	liveTabIds := map[string]int{}
+
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy:             testAccCheckDashboardDestroy,
@@ -362,13 +405,14 @@ func TestAccDashboardResourceWithTabs(t *testing.T) {
 					resource.TestCheckResourceAttrSet("metabase_dashboard.test_tabs", "id"),
 					resource.TestCheckResourceAttr("metabase_dashboard.test_tabs", "name", "Dashboard with Tabs"),
 					resource.TestCheckResourceAttrSet("metabase_dashboard.test_tabs", "tabs_json"),
+					testAccCheckDashboardTabsKeepIds("metabase_dashboard.test_tabs", liveTabIds, []string{"Tab 1", "Tab 2"}),
 				),
 			},
 			{
 				ResourceName: "metabase_dashboard.test_tabs",
 				ImportState:  true,
 			},
-			// Update: add an extra card to Tab 1
+			// Update: add an extra card to Tab 1. The existing tabs keep their Metabase IDs.
 			{
 				Config: providerApiKeyConfig + testAccDashboardResourceWithTabs("test_tabs", "Dashboard with Tabs", "A dashboard with tabs", true),
 				Check: resource.ComposeAggregateTestCheckFunc(
@@ -376,8 +420,159 @@ func TestAccDashboardResourceWithTabs(t *testing.T) {
 					resource.TestCheckResourceAttrSet("metabase_dashboard.test_tabs", "id"),
 					resource.TestCheckResourceAttr("metabase_dashboard.test_tabs", "name", "Dashboard with Tabs"),
 					resource.TestCheckResourceAttrSet("metabase_dashboard.test_tabs", "tabs_json"),
+					testAccCheckDashboardTabsKeepIds("metabase_dashboard.test_tabs", liveTabIds, []string{"Tab 1", "Tab 2"}),
+				),
+			},
+			// Update: insert a tab between the two. The existing tabs still keep their IDs, and every card is on its tab.
+			{
+				Config: providerApiKeyConfig + testAccDashboardResourceWithTabsAndExtraTab("test_tabs", "Dashboard with Tabs", "A dashboard with tabs", true, true),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testAccCheckDashboardExists("metabase_dashboard.test_tabs"),
+					testAccCheckDashboardTabsKeepIds("metabase_dashboard.test_tabs", liveTabIds, []string{"Tab 1", "Tab 1.5", "Tab 2"}),
+					testAccCheckDashboardCardTabs("metabase_dashboard.test_tabs", map[string]string{
+						"Content on Tab 1":    "Tab 1",
+						"Extra card on Tab 1": "Tab 1",
+						"Content on Tab 1.5":  "Tab 1.5",
+						"Content on Tab 2":    "Tab 2",
+					}),
 				),
 			},
 		},
 	})
+}
+
+// Reads the dashboard from the Metabase API: tab IDs by name, and the tab name of each text card by its text.
+func testAccGetDashboardTabs(s *terraform.State, resourceName string) (map[string]int, []string, map[string]string, error) {
+	rs, ok := s.RootModule().Resources[resourceName]
+	if !ok {
+		return nil, nil, nil, fmt.Errorf("Failed to find resource %s in state.", resourceName)
+	}
+	id, err := strconv.Atoi(rs.Primary.ID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	response, err := testAccMetabaseClient.GetDashboardWithResponse(context.Background(), id)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	var body struct {
+		Tabs []struct {
+			Id   int    `json:"id"`
+			Name string `json:"name"`
+		} `json:"tabs"`
+		Dashcards []struct {
+			DashboardTabId        int            `json:"dashboard_tab_id"`
+			VisualizationSettings map[string]any `json:"visualization_settings"`
+		} `json:"dashcards"`
+	}
+	if err := json.Unmarshal(response.Body, &body); err != nil {
+		return nil, nil, nil, err
+	}
+
+	tabIds := map[string]int{}
+	tabNames := map[int]string{}
+	order := []string{}
+	for _, t := range body.Tabs {
+		tabIds[t.Name] = t.Id
+		tabNames[t.Id] = t.Name
+		order = append(order, t.Name)
+	}
+	cardTabs := map[string]string{}
+	for _, c := range body.Dashcards {
+		if text, ok := c.VisualizationSettings["text"].(string); ok {
+			cardTabs[text] = tabNames[c.DashboardTabId]
+		}
+	}
+	return tabIds, order, cardTabs, nil
+}
+
+// Checks the dashboard has exactly the given tabs, in that order, and that every tab already seen in `known` kept its
+// Metabase ID. New tabs are added to `known`.
+func testAccCheckDashboardTabsKeepIds(resourceName string, known map[string]int, expectedOrder []string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		tabIds, order, _, err := testAccGetDashboardTabs(s, resourceName)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(order, expectedOrder) {
+			return fmt.Errorf("Expected tabs %v, got %v.", expectedOrder, order)
+		}
+		for name, id := range tabIds {
+			if previous, ok := known[name]; ok && previous != id {
+				return fmt.Errorf("Tab %q was recreated: ID %d became %d.", name, previous, id)
+			}
+			known[name] = id
+		}
+		return nil
+	}
+}
+
+// Checks each text card (by its text) is on the expected tab (by its name).
+func testAccCheckDashboardCardTabs(resourceName string, expected map[string]string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		_, _, cardTabs, err := testAccGetDashboardTabs(s, resourceName)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(cardTabs, expected) {
+			return fmt.Errorf("Expected cards on tabs %v, got %v.", expected, cardTabs)
+		}
+		return nil
+	}
+}
+
+func TestMakeLiveTabIdsFromRawBody(t *testing.T) {
+	body := []byte(`{"tabs": [{"id": 49, "name": "Summary"}, {"id": 50, "name": "Commands"}]}`)
+
+	got, diags := makeLiveTabIdsFromRawBody(body, types.StringValue(`[{"id": 20, "name": "Summary"}, {"id": 22, "name": "Commands"}, {"id": 24, "name": "Coins"}]`))
+	if diags.HasError() {
+		t.Fatalf("unexpected error: %v", diags)
+	}
+	if want := map[int]int{20: 49, 22: 50}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+
+	got, diags = makeLiveTabIdsFromRawBody(body, types.StringNull())
+	if diags.HasError() || len(got) != 0 {
+		t.Errorf("no tabs in state: got %v, %v", got, diags)
+	}
+
+	got, diags = makeLiveTabIdsFromRawBody([]byte(`{"tabs": []}`), types.StringValue(`[{"id": 1, "name": "Tab"}]`))
+	if diags.HasError() || len(got) != 0 {
+		t.Errorf("no tabs in Metabase: got %v, %v", got, diags)
+	}
+}
+
+func TestMakeTabsAndCardsFromModelKeepLiveTabIds(t *testing.T) {
+	live := map[int]int{1: 49, 2: 50}
+
+	tabs, diags := makeTabsFromModel(types.StringValue(`[{"id": 1, "name": "A"}, {"id": 3, "name": "New"}, {"id": 2, "name": "B"}]`), live)
+	if diags.HasError() {
+		t.Fatalf("unexpected error: %v", diags)
+	}
+	gotTabIds := []any{}
+	for _, tab := range tabs {
+		gotTabIds = append(gotTabIds, tab["id"])
+	}
+	if want := []any{49, -3, 50}; !reflect.DeepEqual(gotTabIds, want) {
+		t.Errorf("tab ids: got %v, want %v", gotTabIds, want)
+	}
+
+	cards, diags := makeCardsFromModel(types.StringValue(`[{"dashboard_tab_id": 2}, {"dashboard_tab_id": 3}, {"card_id": 7}]`), live)
+	if diags.HasError() {
+		t.Fatalf("unexpected error: %v", diags)
+	}
+	if cards[0]["dashboard_tab_id"] != 50 || cards[1]["dashboard_tab_id"] != -3 {
+		t.Errorf("card tab ids: got %v, %v", cards[0]["dashboard_tab_id"], cards[1]["dashboard_tab_id"])
+	}
+	if _, ok := cards[2]["dashboard_tab_id"]; ok {
+		t.Errorf("tabless card got a tab id: %v", cards[2])
+	}
+
+	// On create there are no live tabs: every ID is negated, as before.
+	tabs, _ = makeTabsFromModel(types.StringValue(`[{"id": 1, "name": "A"}]`), nil)
+	if tabs[0]["id"] != -1 {
+		t.Errorf("create: got %v, want -1", tabs[0]["id"])
+	}
 }
