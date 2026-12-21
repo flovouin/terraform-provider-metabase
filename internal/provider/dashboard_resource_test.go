@@ -455,6 +455,9 @@ func testAccGetDashboardTabs(s *terraform.State, resourceName string) (map[strin
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if response.StatusCode() != 200 {
+		return nil, nil, nil, fmt.Errorf("Received unexpected status code %d from the Metabase API when getting dashboard %d.", response.StatusCode(), id)
+	}
 
 	var body struct {
 		Tabs []struct {
@@ -574,5 +577,35 @@ func TestMakeTabsAndCardsFromModelKeepLiveTabIds(t *testing.T) {
 	tabs, _ = makeTabsFromModel(types.StringValue(`[{"id": 1, "name": "A"}]`), nil)
 	if tabs[0]["id"] != -1 {
 		t.Errorf("create: got %v, want -1", tabs[0]["id"])
+	}
+}
+
+func TestUpdateTabsFromRawBodyKeepsFormatting(t *testing.T) {
+	body := []byte(`{"tabs": [{"id": 49, "name": "A", "position": 0}, {"id": 50, "name": "B", "position": 1}]}`)
+
+	// The same tabs, formatted by hand rather than by `jsonencode`: `tabs_json` should be left untouched.
+	formatted := `[
+  { "id": 1, "name": "A" },
+  { "id": 2, "name": "B" }
+]`
+	data := DashboardResourceModel{TabsJson: types.StringValue(formatted)}
+	mapping, diags := updateTabsFromRawBody(body, &data)
+	if diags.HasError() {
+		t.Fatalf("unexpected error: %v", diags)
+	}
+	if want := map[int]int{49: 1, 50: 2}; !reflect.DeepEqual(mapping, want) {
+		t.Errorf("mapping: got %v, want %v", mapping, want)
+	}
+	if got := data.TabsJson.ValueString(); got != formatted {
+		t.Errorf("tabs_json was rewritten: got %q, want %q", got, formatted)
+	}
+
+	// A tab renamed in Metabase is still a difference, reported with the user-provided IDs.
+	data = DashboardResourceModel{TabsJson: types.StringValue(`[{ "id": 1, "name": "A" }, { "id": 2, "name": "Old" }]`)}
+	if _, diags = updateTabsFromRawBody(body, &data); diags.HasError() {
+		t.Fatalf("unexpected error: %v", diags)
+	}
+	if got, want := data.TabsJson.ValueString(), `[{"id":1,"name":"A"},{"id":2,"name":"B"}]`; got != want {
+		t.Errorf("renamed tab: got %q, want %q", got, want)
 	}
 }

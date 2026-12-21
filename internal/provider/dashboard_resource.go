@@ -390,8 +390,9 @@ func updateTabsFromRawBody(bytes []byte, data *DashboardResourceModel) (map[int]
 			if i < len(existingTabs) {
 				if userId, ok := existingTabs[i]["id"].(float64); ok {
 					tabIdMapping[int(metabaseId)] = int(userId)
-					// Replace Metabase ID with user ID in the response.
-					tab["id"] = int(userId)
+					// Replace Metabase ID with user ID in the response. It is kept as a float64, like the IDs unmarshalled from
+					// `tabs_json`, such that the comparison below only sees actual differences.
+					tab["id"] = userId
 				}
 			}
 		}
