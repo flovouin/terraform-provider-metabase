@@ -1,5 +1,12 @@
 package: metabase
 generate:
-  - client
-  - types
+  client: true
+  models: true
 output: metabase/client.gen.go
+output-options:
+  struct-tags:
+    tags:
+      # Omits all unset optional attributes from requests, including nullable ones, which oapi-codegen otherwise sends as
+      # `null`. When updating an object, Metabase leaves omitted attributes unchanged, but clears those set to `null`.
+      - name: json
+        template: "{{.FieldName}}{{if .IsOptional}},omitempty{{end}}"
