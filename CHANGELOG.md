@@ -1,10 +1,12 @@
 ## Unreleased
 
+## 0.20.1 (2026-12-22)
+
 BUG FIXES:
 
-- `metabase_dashboard`: updating a dashboard no longer recreates its tabs. Tabs that already exist in Metabase keep their ID, such that links to a tab keep working, and only tabs added to `tabs_json` are created. After importing a dashboard, the state holds the tab IDs from Metabase: if the configuration uses other IDs, the first apply still recreates the tabs, once.
-- `metabase_dashboard`: fix the "Provider produced inconsistent result after apply" error on `cards_json` when the cards of a dashboard with tabs are not listed in the order of their `dashboard_tab_id`.
-- `metabase_dashboard`: fix the same error on `tabs_json` when it is not formatted like the output of `jsonencode`, e.g. when written as a heredoc.
+- `metabase_dashboard`: updating a dashboard no longer recreates its tabs. Tabs that already exist in Metabase keep their ID, such that links to a tab keep working, and only tabs added to `tabs_json` are created. After importing a dashboard, the state holds the tab IDs from Metabase: if the configuration uses other IDs, the first apply still recreates the tabs, once. (Thanks @RafaelCartenet!)
+- `metabase_dashboard`: fix the "Provider produced inconsistent result after apply" error on `cards_json` when the cards of a dashboard with tabs are not listed in the order of their `dashboard_tab_id`. (Thanks @RafaelCartenet!)
+- `metabase_dashboard`: fix the same error on `tabs_json` when it is not formatted like the output of `jsonencode`, e.g. when written as a heredoc. (Thanks @RafaelCartenet!)
 
 ## 0.20.0 (2026-11-16)
 
