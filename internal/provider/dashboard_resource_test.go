@@ -609,3 +609,148 @@ func TestUpdateTabsFromRawBodyKeepsFormatting(t *testing.T) {
 		t.Errorf("renamed tab: got %q, want %q", got, want)
 	}
 }
+
+func testAccDashboardResourceWithInlineParameters(name string, description string) string {
+	return fmt.Sprintf(`
+resource "metabase_dashboard" "%[1]s" {
+  name        = "Dashboard with inline parameters"
+  description = "%[2]s"
+
+  parameters_json = jsonencode([
+    { id = "aaaa1111", name = "Header", slug = "header", type = "string/=", sectionId = "string" },
+    { id = "bbbb2222", name = "Inline", slug = "inline", type = "string/=", sectionId = "string" },
+  ])
+
+  tabs_json = jsonencode([{ id = 1, name = "Tab 1" }])
+
+  cards_json = jsonencode([
+    for i, inline in [["bbbb2222"], null] : merge(
+      {
+        card_id            = null
+        dashboard_tab_id   = 1
+        col                = i * 6
+        row                = 0
+        size_x             = 6
+        size_y             = 3
+        series             = []
+        parameter_mappings = []
+        visualization_settings = {
+          virtual_card = {
+            name                   = null
+            display                = "text"
+            visualization_settings = {}
+            dataset_query          = {}
+            archived               = false
+          }
+          text = "Card ${i}"
+        }
+      },
+      inline == null ? {} : { inline_parameters = inline },
+    )
+  ])
+}
+`,
+		name,
+		description,
+	)
+}
+
+// Checks the parameters of the dashboard in Metabase, and the ones displayed on its cards.
+func testAccCheckDashboardParameters(resourceName string, expectedParameters []string, expectedInline []string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[resourceName]
+		if !ok {
+			return fmt.Errorf("Failed to find resource %s in state.", resourceName)
+		}
+		id, err := strconv.Atoi(rs.Primary.ID)
+		if err != nil {
+			return err
+		}
+		response, err := testAccMetabaseClient.GetDashboardWithResponse(context.Background(), id)
+		if err != nil {
+			return err
+		}
+		if response.StatusCode() != 200 {
+			return fmt.Errorf("Received unexpected status code %d from the Metabase API when getting dashboard %d.", response.StatusCode(), id)
+		}
+
+		var body struct {
+			Parameters []struct {
+				Id string `json:"id"`
+			} `json:"parameters"`
+			Dashcards []struct {
+				InlineParameters []string `json:"inline_parameters"`
+			} `json:"dashcards"`
+		}
+		if err := json.Unmarshal(response.Body, &body); err != nil {
+			return err
+		}
+
+		parameters := []string{}
+		for _, p := range body.Parameters {
+			parameters = append(parameters, p.Id)
+		}
+		inline := []string{}
+		for _, c := range body.Dashcards {
+			inline = append(inline, c.InlineParameters...)
+		}
+		if !reflect.DeepEqual(parameters, expectedParameters) {
+			return fmt.Errorf("Expected parameters %v, got %v.", expectedParameters, parameters)
+		}
+		if !reflect.DeepEqual(inline, expectedInline) {
+			return fmt.Errorf("Expected inline parameters %v, got %v.", expectedInline, inline)
+		}
+		return nil
+	}
+}
+
+func TestAccDashboardResourceWithInlineParameters(t *testing.T) {
+	check := testAccCheckDashboardParameters("metabase_dashboard.test_inline", []string{"aaaa1111", "bbbb2222"}, []string{"bbbb2222"})
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckDashboardDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: providerApiKeyConfig + testAccDashboardResourceWithInlineParameters("test_inline", "Before"),
+				Check:  check,
+			},
+			// Update: the cards are replaced, but the parameter displayed on one of them is kept.
+			{
+				Config: providerApiKeyConfig + testAccDashboardResourceWithInlineParameters("test_inline", "After"),
+				Check:  check,
+			},
+		},
+	})
+}
+
+func TestUpdateCardsFromRawBodyInlineParameters(t *testing.T) {
+	// Metabase returns an empty list for every card without inline parameters.
+	body := []byte(`{"dashcards": [
+		{"id": 10, "card_id": 1, "row": 0, "col": 0, "inline_parameters": ["abc"]},
+		{"id": 11, "card_id": 2, "row": 0, "col": 6, "inline_parameters": []},
+		{"id": 12, "card_id": 3, "row": 0, "col": 12, "inline_parameters": null}
+	]}`)
+
+	for name, cards := range map[string]string{
+		"attribute omitted": `[{"card_id": 1, "row": 0, "col": 0, "inline_parameters": ["abc"]}, {"card_id": 2, "row": 0, "col": 6}, {"card_id": 3, "row": 0, "col": 12}]`,
+		"attribute empty":   `[{"card_id": 1, "row": 0, "col": 0, "inline_parameters": ["abc"]}, {"card_id": 2, "row": 0, "col": 6, "inline_parameters": []}, {"card_id": 3, "row": 0, "col": 12, "inline_parameters": []}]`,
+	} {
+		data := DashboardResourceModel{CardsJson: types.StringValue(cards)}
+		if diags := updateCardsFromRawBody(body, &data, nil); diags.HasError() {
+			t.Fatalf("%s: unexpected error: %v", name, diags)
+		}
+		if got := data.CardsJson.ValueString(); got != cards {
+			t.Errorf("%s: cards_json was rewritten: got %s", name, got)
+		}
+	}
+
+	// An inline parameter removed in Metabase is a difference.
+	data := DashboardResourceModel{CardsJson: types.StringValue(`[{"card_id": 1, "row": 0, "col": 0, "inline_parameters": ["abc"]}]`)}
+	if diags := updateCardsFromRawBody([]byte(`{"dashcards": [{"card_id": 1, "row": 0, "col": 0, "inline_parameters": []}]}`), &data, nil); diags.HasError() {
+		t.Fatalf("unexpected error: %v", diags)
+	}
+	if got, want := data.CardsJson.ValueString(), `[{"card_id":1,"col":0,"row":0}]`; got != want {
+		t.Errorf("removed inline parameter: got %s, want %s", got, want)
+	}
+}
