@@ -59,6 +59,21 @@ var allowedDashcardAttributes = map[string]bool{
 	"parameter_mappings":     true,
 	"visualization_settings": true,
 	"dashboard_tab_id":       true,
+	"inline_parameters":      true,
+}
+
+// Removes `inline_parameters` from the cards for which it is empty. Metabase returns an empty list for every card without
+// inline parameters, which should not be seen as a difference when the attribute is not specified in `cards_json`.
+func removeEmptyInlineParameters(cards []any) {
+	for _, c := range cards {
+		card, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		if inlineParameters, ok := card["inline_parameters"].([]any); !ok || len(inlineParameters) == 0 {
+			delete(card, "inline_parameters")
+		}
+	}
 }
 
 // toInt extracts an integer from an interface{} that could be float64 (from JSON) or int.
@@ -305,6 +320,9 @@ func updateCardsFromRawBody(bytes []byte, data *DashboardResourceModel, tabIdMap
 			return diags
 		}
 	}
+
+	removeEmptyInlineParameters(dashcards)
+	removeEmptyInlineParameters(existingCards)
 
 	// Sort both arrays by position before comparing to avoid spurious diffs due to API returning
 	// cards in a different order than provided.
@@ -647,7 +665,36 @@ func makeUpdateFromModel(ctx context.Context, client metabase.ClientWithResponse
 		return nil, diags
 	}
 
+	// The update replaces the existing cards. When Metabase deletes a card, it also removes the card's
+	// `inline_parameters` from the dashboard, even though a new card has just been sent with the same ones.
+	// In this case the parameters are sent again, now that the old cards are gone.
+	if hasMissingParameters(*parameters, updateResp.JSON200.Parameters) {
+		updateResp, err = client.UpdateDashboardWithResponse(ctx, dashboardId, metabase.UpdateDashboardBody{
+			Parameters: parameters,
+		})
+		diags.Append(checkMetabaseResponse(updateResp, err, []int{200}, operation+" (restore parameters)")...)
+		if diags.HasError() {
+			return nil, diags
+		}
+	}
+
 	return updateResp, diags
+}
+
+// Returns whether at least one of the expected parameters is missing from the actual ones, based on their IDs.
+func hasMissingParameters(expected []metabase.DashboardParameter, actual []metabase.DashboardParameter) bool {
+	actualIds := make(map[string]bool, len(actual))
+	for _, p := range actual {
+		actualIds[p.Id] = true
+	}
+
+	for _, p := range expected {
+		if !actualIds[p.Id] {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (r *DashboardResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {

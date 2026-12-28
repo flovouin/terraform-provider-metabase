@@ -1,5 +1,10 @@
 ## Unreleased
 
+BUG FIXES:
+
+- `metabase_dashboard`: support `inline_parameters` in `cards_json`, which displays dashboard parameters on a card rather than at the top of the dashboard. The attribute was already sent to Metabase, but dropped when reading the dashboard back, which caused a "Provider produced inconsistent result after apply" error.
+- `metabase_dashboard`: updating a dashboard with tabs no longer removes the parameters referenced by `inline_parameters` from the dashboard. This is a regression of 0.20.1.
+
 ## 0.20.1 (2026-12-22)
 
 BUG FIXES:
